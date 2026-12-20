@@ -6,9 +6,14 @@
 #
 
 set -euo pipefail
+umask 077
 
 # ======================== 全局变量 ========================
+SCRIPT_VERSION="2.0.0"
 SCRIPT_URL="https://raw.githubusercontent.com/moyuem/ddns-cf/main/socks.sh"
+SCRIPT_SHA_URL="${SCRIPT_URL}.sha256"
+RUN_USER="xray-socks"
+LOGROTATE_FILE="/etc/logrotate.d/xray-socks"
 SCRIPT_PATH="/usr/local/bin/socks"
 INSTALL_DIR="/usr/local/etc/xray"
 CONFIG_FILE="${INSTALL_DIR}/config.json"
@@ -45,11 +50,28 @@ check_os() {
   fi
   . /etc/os-release
   OS_ID="${ID,,}"
+
+  if ! command -v systemctl &>/dev/null || [[ ! -d /run/systemd/system ]]; then
+    err "未检测到 systemd，本脚本仅支持使用 systemd 的系统"
+    exit 1
+  fi
 }
 
 press_any_key() {
   echo ""
-  read -rp "按回车键返回菜单..." _
+  read -rp "按回车键返回菜单..." _ || true
+}
+
+require_cmds() {
+  local missing=() c
+  for c in "$@"; do
+    command -v "${c}" &>/dev/null || missing+=("${c}")
+  done
+  if (( ${#missing[@]} > 0 )); then
+    err "缺少依赖命令: ${missing[*]}"
+    return 1
+  fi
+  return 0
 }
 
 sha256_file() {
@@ -147,6 +169,33 @@ validate_script_file() {
   return 0
 }
 
+# 从 SCRIPT_SHA_URL 获取发布的 SHA256 并比对下载的脚本
+verify_script_checksum() {
+  local script_path="$1" expected actual sha_file
+
+  sha_file="$(mktemp /tmp/socks_sha.XXXXXX)"
+  if ! curl -fsL --max-time 15 "${SCRIPT_SHA_URL}?t=$(date +%s)" -o "${sha_file}" 2>/dev/null; then
+    rm -f "${sha_file}"
+    err "无法获取脚本校验文件: ${SCRIPT_SHA_URL}"
+    return 1
+  fi
+
+  expected="$(extract_sha256_from_file "${sha_file}" "socks.sh" || true)"
+  rm -f "${sha_file}"
+  if [[ -z "${expected}" ]]; then
+    err "校验文件格式无效"
+    return 1
+  fi
+
+  actual="$(sha256_file "${script_path}")" || return 1
+  if [[ "${actual}" != "${expected}" ]]; then
+    err "脚本 SHA256 校验失败 (期望 ${expected}, 实际 ${actual})"
+    return 1
+  fi
+
+  return 0
+}
+
 validate_port() {
   local port="$1"
 
@@ -198,11 +247,35 @@ restore_file_or_remove() {
 get_public_ip() {
   local ip=""
   # 强制 IPv4
-  ip="$(curl -4 -s --max-time 5 ifconfig.me 2>/dev/null || true)"
-  [[ -z "${ip}" ]] && ip="$(curl -4 -s --max-time 5 ip.sb 2>/dev/null || true)"
-  [[ -z "${ip}" ]] && ip="$(curl -4 -s --max-time 5 api.ipify.org 2>/dev/null || true)"
-  [[ -z "${ip}" ]] && ip="$(curl -4 -s --max-time 5 ipv4.icanhazip.com 2>/dev/null || true)"
-  echo "${ip}"
+  local url
+  for url in https://api.ipify.org https://ifconfig.me https://ipv4.icanhazip.com https://ip.sb; do
+    ip="$(curl -4 -fsS --max-time 3 "${url}" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "${ip}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+      echo "${ip}"
+      return 0
+    fi
+  done
+
+  # 纯 IPv6 机器回退
+  ip="$(curl -6 -fsS --max-time 3 https://api64.ipify.org 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ "${ip}" == *:* ]]; then
+    echo "${ip}"
+    return 0
+  fi
+  echo ""
+}
+
+format_host_for_url() {
+  local host="$1"
+  if [[ "${host}" == *:* ]]; then
+    printf '[%s]' "${host}"
+  else
+    printf '%s' "${host}"
+  fi
+}
+
+ipv6_available() {
+  [[ -s /proc/net/if_inet6 ]] && [[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" == "0" ]]
 }
 
 get_arch() {
@@ -220,7 +293,7 @@ random_string() {
   local len="${1:-16}" value=""
 
   while [[ ${#value} -lt ${len} ]]; do
-    value+="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c "${len}" || true)"
+    value+="$(head -c $(( len * 4 )) /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' || true)"
   done
 
   printf '%s' "${value:0:len}"
@@ -230,18 +303,35 @@ port_in_use() {
   local port="$1"
 
   if command -v ss &>/dev/null; then
-    ss -tlnu 2>/dev/null | grep -q ":${port} "
+    [[ -n "$(ss -Htlnu "sport = :${port}" 2>/dev/null)" ]]
     return $?
   fi
 
   return 1
 }
 
+# 检查端口可用: 不能是 API 端口，也不能被其它进程占用（当前代理自身端口除外）
+check_port_available() {
+  local port="$1" current="${2:-}"
+
+  if [[ "${port}" == "${XRAY_API_PORT}" ]]; then
+    err "端口 ${XRAY_API_PORT} 为内部统计 API 保留，请换一个端口"
+    return 1
+  fi
+
+  if [[ "${port}" != "${current}" ]] && port_in_use "${port}"; then
+    err "端口 ${port} 已被占用"
+    return 1
+  fi
+
+  return 0
+}
+
 random_port() {
   local port
   while true; do
     port=$(( RANDOM % 40000 + 20000 ))
-    if ! port_in_use "${port}"; then
+    if [[ "${port}" != "${XRAY_API_PORT}" ]] && ! port_in_use "${port}"; then
       echo "${port}"
       return
     fi
@@ -327,9 +417,10 @@ install_self_cmd() {
   fi
 
   # 通过 bash <(curl ...) 运行，从远程下载
-  local tmp_script="/tmp/socks_self_$$.sh"
-  if curl -sL --max-time 15 "${SCRIPT_URL}" -o "${tmp_script}" 2>/dev/null; then
-    if validate_script_file "${tmp_script}"; then
+  local tmp_script
+  tmp_script="$(mktemp /tmp/socks_self.XXXXXX)"
+  if curl -fsL --max-time 15 "${SCRIPT_URL}" -o "${tmp_script}" 2>/dev/null; then
+    if validate_script_file "${tmp_script}" && verify_script_checksum "${tmp_script}"; then
       cp -f "${tmp_script}" "${SCRIPT_PATH}"
       chmod +x "${SCRIPT_PATH}"
       msg "已安装快捷命令: socks"
@@ -348,24 +439,46 @@ install_deps() {
   msg "安装基础依赖..."
   case "${OS_ID}" in
     ubuntu|debian)
-      apt-get update -qq
-      apt-get install -y -qq curl wget unzip jq >/dev/null 2>&1
+      apt-get update -qq || warn "apt-get update 失败，继续尝试安装"
+      apt-get install -y -qq curl unzip jq iproute2 logrotate || true
       ;;
     centos|rhel|rocky|alma)
-      yum install -y -q curl wget unzip jq >/dev/null 2>&1
+      yum install -y -q curl unzip jq iproute logrotate || true
       ;;
     fedora)
-      dnf install -y -q curl wget unzip jq >/dev/null 2>&1
+      dnf install -y -q curl unzip jq iproute logrotate || true
       ;;
     *)
-      warn "未知发行版，请确保已安装 curl wget unzip jq"
+      warn "未知发行版，请确保已安装 curl unzip jq"
       ;;
   esac
+
+  require_cmds curl unzip jq
 }
 
-# ======================== Xray 安装 ========================
+# ======================== Xray 安装 / 更新 ========================
+xray_installed_version() {
+  [[ -x "${XRAY_BIN}" ]] || return 1
+  "${XRAY_BIN}" version 2>/dev/null | sed -n '1s/^Xray \([0-9][0-9.]*\).*/\1/p'
+}
+
+fetch_latest_release_json() {
+  local i json
+  for i in 1 2 3; do
+    json="$(curl -fsSL --max-time 15 "https://api.github.com/repos/XTLS/Xray-core/releases/latest" 2>/dev/null || true)"
+    if [[ -n "${json}" ]] && jq -e '.tag_name' <<< "${json}" &>/dev/null; then
+      printf '%s' "${json}"
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
 install_xray() {
-  if [[ -f "${XRAY_BIN}" ]]; then
+  local mode="${1:-install}"
+
+  if [[ -f "${XRAY_BIN}" && "${mode}" != "update" ]]; then
     msg "Xray 已存在，跳过下载"
     return 0
   fi
@@ -379,12 +492,25 @@ install_xray() {
 
   msg "获取 Xray 最新版本..."
   local release_json latest_ver
-  release_json="$(curl -sL --max-time 15 "https://api.github.com/repos/XTLS/Xray-core/releases/latest" || true)"
+  if ! release_json="$(fetch_latest_release_json)"; then
+    err "获取 Xray 版本失败（可能触发 GitHub API 限流，请稍后重试）"
+    return 1
+  fi
   latest_ver="$(jq -r '.tag_name // empty' <<< "${release_json}" 2>/dev/null || true)"
 
   if [[ -z "${latest_ver}" || "${latest_ver}" == "null" ]]; then
     err "获取 Xray 版本失败"
     return 1
+  fi
+
+  if [[ "${mode}" == "update" ]]; then
+    local cur_ver
+    cur_ver="$(xray_installed_version || true)"
+    if [[ -n "${cur_ver}" && "v${cur_ver}" == "${latest_ver}" ]]; then
+      msg "Xray 已是最新版本 (${latest_ver})"
+      return 0
+    fi
+    msg "当前版本: ${cur_ver:-未知}，最新版本: ${latest_ver}"
   fi
 
   local zip_name="Xray-linux-${arch}.zip"
@@ -406,17 +532,18 @@ install_xray() {
   fi
 
   msg "下载 Xray ${latest_ver} (${arch})..."
-  local tmp_zip="/tmp/xray_$$.zip"
-  local tmp_checksum="/tmp/xray_$$.zip.dgst"
-  local tmp_dir="/tmp/xray_$$"
+  local tmp_zip tmp_checksum tmp_dir
+  tmp_zip="$(mktemp /tmp/xray.XXXXXX.zip)"
+  tmp_checksum="$(mktemp /tmp/xray.XXXXXX.dgst)"
+  tmp_dir="$(mktemp -d /tmp/xray.XXXXXX)"
 
-  if ! curl -sL --max-time 120 "${dl_url}" -o "${tmp_zip}"; then
+  if ! curl -fsSL --max-time 120 "${dl_url}" -o "${tmp_zip}"; then
     err "下载 Xray 失败"
     rm -rf "${tmp_zip}" "${tmp_checksum}" "${tmp_dir}"
     return 1
   fi
 
-  if [[ -z "$(normalize_sha256 "${api_digest}")" ]] && ! curl -sL --max-time 30 "${checksum_url}" -o "${tmp_checksum}"; then
+  if [[ -z "$(normalize_sha256 "${api_digest}")" ]] && ! curl -fsSL --max-time 30 "${checksum_url}" -o "${tmp_checksum}"; then
     err "下载 Xray 校验文件失败"
     rm -rf "${tmp_zip}" "${tmp_checksum}" "${tmp_dir}"
     return 1
@@ -443,13 +570,59 @@ install_xray() {
     return 1
   fi
 
-  mkdir -p "${tmp_dir}"
-  unzip -qo "${tmp_zip}" -d "${tmp_dir}"
-  cp -f "${tmp_dir}/xray" "${XRAY_BIN}"
-  chmod +x "${XRAY_BIN}"
+  if ! unzip -qo "${tmp_zip}" -d "${tmp_dir}" || [[ ! -f "${tmp_dir}/xray" ]]; then
+    err "解压 Xray 安装包失败"
+    rm -rf "${tmp_zip}" "${tmp_checksum}" "${tmp_dir}"
+    return 1
+  fi
 
+  local bin_backup=""
+  if [[ -f "${XRAY_BIN}" ]]; then
+    bin_backup="${XRAY_BIN}.bak"
+    cp -f "${XRAY_BIN}" "${bin_backup}"
+  fi
+
+  install -m 0755 "${tmp_dir}/xray" "${XRAY_BIN}"
   rm -rf "${tmp_zip}" "${tmp_checksum}" "${tmp_dir}"
+
+  if [[ "${mode}" == "update" && -n "${bin_backup}" ]]; then
+    if [[ -f "${CONFIG_FILE}" ]] && ! "${XRAY_BIN}" run -test -config "${CONFIG_FILE}" >/dev/null 2>&1; then
+      mv -f "${bin_backup}" "${XRAY_BIN}"
+      err "新版本无法加载现有配置，已回滚到旧版本"
+      return 1
+    fi
+    rm -f "${bin_backup}"
+  fi
+
   msg "Xray ${latest_ver} 安装完成"
+}
+
+# ---- 更新 Xray 内核 ----
+update_xray() {
+  echo ""
+  if [[ ! -f "${XRAY_BIN}" ]]; then
+    warn "未安装 Xray，请先安装"
+    press_any_key
+    return
+  fi
+
+  if ! require_cmds curl unzip jq; then
+    press_any_key
+    return
+  fi
+
+  if install_xray update; then
+    if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
+      systemctl restart "${SERVICE_NAME}" 2>/dev/null || true
+      sleep 1
+      if systemctl is-active --quiet "${SERVICE_NAME}"; then
+        msg "✅ 服务已重启"
+      else
+        err "服务重启失败，请查看日志: journalctl -u ${SERVICE_NAME}"
+      fi
+    fi
+  fi
+  press_any_key
 }
 
 # ======================== 配置生成 ========================
@@ -457,6 +630,7 @@ write_user_data() {
   local port="$1" user="$2" pass="$3"
   local data_tmp="${DATA_FILE}.tmp.$$"
 
+  mkdir -p "${INSTALL_DIR}"
   if ! jq -n \
     --argjson port "${port}" \
     --arg user "${user}" \
@@ -467,14 +641,54 @@ write_user_data() {
     return 1
   fi
 
+  chmod 600 "${data_tmp}"
   mv -f "${data_tmp}" "${DATA_FILE}"
+}
+
+# 创建专用非 root 用户
+ensure_run_user() {
+  if ! id -u "${RUN_USER}" &>/dev/null; then
+    local nologin="/usr/sbin/nologin"
+    [[ -x "${nologin}" ]] || nologin="/sbin/nologin"
+    [[ -x "${nologin}" ]] || nologin="/bin/false"
+    useradd --system --no-create-home --shell "${nologin}" "${RUN_USER}"
+  fi
+}
+
+# 设置配置/日志目录权限（密码所在文件仅 root 及服务用户可读）
+apply_permissions() {
+  ensure_run_user
+  mkdir -p "${INSTALL_DIR}" "${LOG_DIR}"
+  chown root:"${RUN_USER}" "${INSTALL_DIR}"
+  chmod 750 "${INSTALL_DIR}"
+  if [[ -f "${CONFIG_FILE}" ]]; then
+    chown root:"${RUN_USER}" "${CONFIG_FILE}"
+    chmod 640 "${CONFIG_FILE}"
+  fi
+  if [[ -f "${DATA_FILE}" ]]; then
+    chown root:root "${DATA_FILE}"
+    chmod 600 "${DATA_FILE}"
+  fi
+  chown -R "${RUN_USER}:${RUN_USER}" "${LOG_DIR}"
+  chmod 750 "${LOG_DIR}"
+  return 0
 }
 
 generate_config() {
   local port="$1" user="$2" pass="$3"
   local config_tmp="${CONFIG_FILE}.tmp.$$"
+  local listen_addr="0.0.0.0" udp_ip=""
 
   mkdir -p "${INSTALL_DIR}" "${LOG_DIR}"
+
+  # 支持 IPv6 时使用双栈监听
+  if ipv6_available; then
+    listen_addr="::"
+  fi
+
+  # UDP ASSOCIATE 需要告知客户端可达的公网 IPv4 地址
+  udp_ip="$(get_public_ip)"
+  [[ "${udp_ip}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || udp_ip=""
 
   if ! jq -n \
     --arg access "${LOG_DIR}/access.log" \
@@ -483,6 +697,8 @@ generate_config() {
     --argjson api_port "${XRAY_API_PORT}" \
     --arg user "${user}" \
     --arg pass "${pass}" \
+    --arg listen "${listen_addr}" \
+    --arg udp_ip "${udp_ip}" \
     '{
       log: {
         access: $access,
@@ -506,9 +722,9 @@ generate_config() {
         {
           tag: "socks-in",
           port: $port,
-          listen: "0.0.0.0",
+          listen: $listen,
           protocol: "socks",
-          settings: {
+          settings: ({
             auth: "password",
             accounts: [
               {
@@ -517,7 +733,7 @@ generate_config() {
               }
             ],
             udp: true
-          }
+          } + (if $udp_ip != "" then {ip: $udp_ip} else {} end))
         },
         {
           tag: "api",
@@ -564,6 +780,7 @@ generate_config() {
     return 1
   fi
 
+  apply_permissions
   msg "配置文件已生成: ${CONFIG_FILE}"
 }
 
@@ -585,6 +802,7 @@ validate_xray_config() {
 
 # ======================== systemd 服务 ========================
 create_service() {
+  ensure_run_user
   cat > "${SERVICE_FILE}" <<EOF
 [Unit]
 Description=Xray SOCKS5 Proxy Service
@@ -593,52 +811,105 @@ After=network.target nss-lookup.target
 
 [Service]
 Type=simple
+User=${RUN_USER}
+Group=${RUN_USER}
 ExecStart=${XRAY_BIN} run -config ${CONFIG_FILE}
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=65535
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+ReadWritePaths=${LOG_DIR}
 
 [Install]
 WantedBy=multi-user.target
 EOF
+  chmod 644 "${SERVICE_FILE}"
 
   systemctl daemon-reload
   systemctl enable "${SERVICE_NAME}" >/dev/null 2>&1
+
+  # 日志轮转
+  if [[ -d /etc/logrotate.d ]]; then
+    cat > "${LOGROTATE_FILE}" <<EOF
+${LOG_DIR}/*.log {
+    weekly
+    rotate 4
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+    chmod 644 "${LOGROTATE_FILE}"
+  fi
+
   msg "systemd 服务已创建"
 }
 
 # ======================== 防火墙 ========================
+# ufw / firewalld 已接管时，不再直接操作 iptables，避免重复规则
+firewall_managed() {
+  if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    return 0
+  fi
+  if command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
+    return 0
+  fi
+  return 1
+}
+
+save_iptables_rules() {
+  if command -v netfilter-persistent &>/dev/null; then
+    netfilter-persistent save >/dev/null 2>&1 || true
+  elif command -v service &>/dev/null && [[ -f /etc/sysconfig/iptables ]]; then
+    service iptables save >/dev/null 2>&1 || true
+  fi
+}
+
 open_firewall() {
   local port="$1"
 
   # ufw
-  if command -v ufw &>/dev/null && ufw status | grep -q "active"; then
-    ufw allow "${port}/tcp" >/dev/null 2>&1
-    ufw allow "${port}/udp" >/dev/null 2>&1
+  if command -v ufw &>/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    ufw allow "${port}/tcp" >/dev/null 2>&1 || true
+    ufw allow "${port}/udp" >/dev/null 2>&1 || true
     msg "ufw 已放行端口 ${port}"
   fi
 
   # firewalld
   if command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
-    firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1
-    firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1
-    firewall-cmd --reload >/dev/null 2>&1
+    firewall-cmd --permanent --add-port="${port}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --permanent --add-port="${port}/udp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
     msg "firewalld 已放行端口 ${port}"
   fi
 
+  firewall_managed && return 0
+
   # iptables（兜底）
   if command -v iptables &>/dev/null; then
-    iptables  -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null \
-      || iptables  -I INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null
-    iptables  -C INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null \
-      || iptables  -I INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null
+    iptables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null \
+      || iptables -I INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || true
+    iptables -C INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null \
+      || iptables -I INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null || true
   fi
   if command -v ip6tables &>/dev/null; then
     ip6tables -C INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null \
-      || ip6tables -I INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null
+      || ip6tables -I INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || true
     ip6tables -C INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null \
-      || ip6tables -I INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null
+      || ip6tables -I INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null || true
   fi
+  save_iptables_rules
 }
 
 close_firewall() {
@@ -646,20 +917,25 @@ close_firewall() {
   [[ -z "${port}" ]] && return 0
 
   if command -v ufw &>/dev/null; then
-    ufw --force delete allow "${port}/tcp" 2>/dev/null || true
-    ufw --force delete allow "${port}/udp" 2>/dev/null || true
+    ufw --force delete allow "${port}/tcp" >/dev/null 2>&1 || true
+    ufw --force delete allow "${port}/udp" >/dev/null 2>&1 || true
   fi
 
-  if command -v firewall-cmd &>/dev/null; then
-    firewall-cmd --permanent --remove-port="${port}/tcp" 2>/dev/null || true
-    firewall-cmd --permanent --remove-port="${port}/udp" 2>/dev/null || true
-    firewall-cmd --reload 2>/dev/null || true
+  if command -v firewall-cmd &>/dev/null && systemctl is-active --quiet firewalld; then
+    firewall-cmd --permanent --remove-port="${port}/tcp" >/dev/null 2>&1 || true
+    firewall-cmd --permanent --remove-port="${port}/udp" >/dev/null 2>&1 || true
+    firewall-cmd --reload >/dev/null 2>&1 || true
   fi
 
-  iptables  -D INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || true
-  iptables  -D INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null || true
-  ip6tables -D INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || true
-  ip6tables -D INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null || true
+  if command -v iptables &>/dev/null; then
+    iptables -D INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || true
+    iptables -D INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null || true
+  fi
+  if command -v ip6tables &>/dev/null; then
+    ip6tables -D INPUT -p tcp --dport "${port}" -j ACCEPT 2>/dev/null || true
+    ip6tables -D INPUT -p udp --dport "${port}" -j ACCEPT 2>/dev/null || true
+  fi
+  save_iptables_rules
 }
 
 # ======================== 读取现有配置 ========================
@@ -745,8 +1021,8 @@ install_proxy() {
     [[ "${yn,,}" != "y" ]] && return 0
   fi
 
-  install_deps
-  install_xray
+  install_deps || { press_any_key; return; }
+  install_xray || { press_any_key; return; }
 
   echo ""
   read -rp "设置端口 (留空随机): " input_port
@@ -755,10 +1031,17 @@ install_proxy() {
   read -rp "设置用户名 (留空随机): " input_user
   local user="${input_user:-user$(random_string 5)}"
 
-  read -rp "设置密码 (留空随机): " input_pass
+  read -rsp "设置密码 (留空随机，输入不回显): " input_pass
+  echo ""
   local pass="${input_pass:-$(random_string 16)}"
 
+  local cur_port=""
+  if load_user_data; then
+    cur_port="${CURRENT_PORT}"
+  fi
+
   if ! validate_port "${port}" \
+    || ! check_port_available "${port}" "${cur_port}" \
     || ! validate_credential "用户名" "${user}" \
     || ! validate_credential "密码" "${pass}"; then
     press_any_key
@@ -861,9 +1144,10 @@ show_connection_info() {
     fi
   fi
 
-  local ip
+  local ip host
   ip="$(get_public_ip)"
   [[ -z "${ip}" ]] && ip="<服务器IP>"
+  host="$(format_host_for_url "${ip}")"
 
   echo -e "${CYAN}${BOLD}"
   echo "  ╔══════════════════════════════════════════════╗"
@@ -874,7 +1158,7 @@ show_connection_info() {
   echo -e "  ║  用户名: ${user}"
   echo -e "  ║  密码:   ${pass}"
   echo "  ╠══════════════════════════════════════════════╣"
-  echo -e "  ║  URL:  socks5://${user}:${pass}@${ip}:${port}"
+  echo -e "  ║  URL:  socks5://${user}:${pass}@${host}:${port}"
   echo "  ╚══════════════════════════════════════════════╝"
   echo -e "${NC}"
 }
@@ -1069,18 +1353,20 @@ modify_config() {
   echo "  当前配置:"
   echo "    端口:   ${CURRENT_PORT}"
   echo "    用户名: ${CURRENT_USER}"
-  echo "    密码:   ${CURRENT_PASS}"
+  echo "    密码:   ********（留空不变；可在「查看连接信息」中查看）"
   echo ""
 
   read -rp "新端口 (留空不变): " new_port
   read -rp "新用户名 (留空不变): " new_user
-  read -rp "新密码 (留空不变): " new_pass
+  read -rsp "新密码 (留空不变，输入不回显): " new_pass
+  echo ""
 
   local port="${new_port:-${CURRENT_PORT}}"
   local user="${new_user:-${CURRENT_USER}}"
   local pass="${new_pass:-${CURRENT_PASS}}"
 
   if ! validate_port "${port}" \
+    || ! check_port_available "${port}" "${CURRENT_PORT}" \
     || ! validate_credential "用户名" "${user}" \
     || ! validate_credential "密码" "${pass}"; then
     press_any_key
@@ -1111,6 +1397,8 @@ modify_config() {
     press_any_key
     return
   fi
+
+  create_service >/dev/null
 
   if ! systemctl restart "${SERVICE_NAME}" 2>/dev/null; then
     restore_file_or_remove "${config_backup}" "${CONFIG_FILE}"
@@ -1145,12 +1433,15 @@ modify_config() {
 update_script() {
   echo ""
   msg "正在检查更新..."
-  local tmp="/tmp/socks_update_$$.sh"
+  local tmp
+  tmp="$(mktemp /tmp/socks_update.XXXXXX)"
 
-  if curl -sL --max-time 15 "${SCRIPT_URL}?t=$(date +%s)" -o "${tmp}" 2>/dev/null; then
-    if validate_script_file "${tmp}"; then
-      cp -f "${tmp}" "${SCRIPT_PATH}"
-      chmod +x "${SCRIPT_PATH}"
+  if curl -fsL --max-time 15 "${SCRIPT_URL}?t=$(date +%s)" -o "${tmp}" 2>/dev/null; then
+    if validate_script_file "${tmp}" && verify_script_checksum "${tmp}"; then
+      local new_ver
+      new_ver="$(sed -n 's/^SCRIPT_VERSION="\(.*\)"$/\1/p' "${tmp}" | sed -n '1p')"
+      msg "当前版本: ${SCRIPT_VERSION}，远程版本: ${new_ver:-未知}"
+      install -m 0755 "${tmp}" "${SCRIPT_PATH}"
       rm -f "${tmp}"
       msg "✅ 更新成功，即将重新加载..."
       sleep 1
@@ -1179,7 +1470,7 @@ full_uninstall() {
   echo "  ║    3. 删除所有配置和日志                     ║"
   echo "  ║    4. 清理防火墙规则                         ║"
   echo "  ║    5. 删除快捷命令 socks                     ║"
-  echo "  ║    6. 恢复系统到安装前状态                   ║"
+  echo "  ║    6. 保留系统依赖包(curl/jq/unzip)                   ║"
   echo "  ╚══════════════════════════════════════════════╝"
   echo -e "${NC}"
 
@@ -1219,14 +1510,20 @@ full_uninstall() {
     msg "  ✔ 已删除程序: ${XRAY_BIN}"
   fi
 
-  # 4. 删除配置和日志目录
+  # 4. 删除配置和日志目录（路径为固定常量，先做非空检查）
   local dirs=("${INSTALL_DIR}" "${LOG_DIR}")
   for d in "${dirs[@]}"; do
-    if [[ -d "${d}" ]]; then
+    if [[ -n "${d}" && "${d}" != "/" && -d "${d}" ]]; then
       rm -rf "${d}"
       msg "  ✔ 已删除目录: ${d}"
     fi
   done
+
+  rm -f "${LOGROTATE_FILE}" "${XRAY_BIN}.bak"
+  if id -u "${RUN_USER}" &>/dev/null; then
+    userdel "${RUN_USER}" 2>/dev/null || true
+    msg "  ✔ 已删除用户: ${RUN_USER}"
+  fi
 
   # 5. 清理防火墙
   if [[ -n "${saved_port}" ]]; then
@@ -1258,7 +1555,7 @@ full_uninstall() {
   echo ""
   echo -e "${GREEN}${BOLD}"
   echo "  ╔══════════════════════════════════════════════╗"
-  echo "  ║     ✅ 卸载完成，系统已恢复到安装前状态     ║"
+  echo "  ║     ✅ 卸载完成(系统依赖包未删除)     ║"
   echo "  ╚══════════════════════════════════════════════╝"
   echo -e "${NC}"
 
@@ -1301,10 +1598,11 @@ show_menu() {
   echo "  8) 修改配置 (端口/用户名/密码)"
   echo "  9) 更新脚本"
   echo "  10) 完整卸载"
+  echo "  11) 更新 Xray 内核"
   echo ""
   echo "  0) 退出"
   echo ""
-  read -rp "  请选择 [0-10]: " choice
+  read -rp "  请选择 [0-11]: " choice
 
   case "${choice}" in
     1) install_proxy   ;;
@@ -1317,6 +1615,7 @@ show_menu() {
     8) modify_config   ;;
     9) update_script   ;;
     10) full_uninstall ;;
+    11) update_xray    ;;
     0) echo ""; msg "再见！"; exit 0 ;;
     *) warn "无效选项，已退出管理面板"; exit 1 ;;
   esac
@@ -1324,9 +1623,26 @@ show_menu() {
 
 # ======================== 主入口 ========================
 main() {
+  case "${1:-}" in
+    -v|--version) echo "socks.sh ${SCRIPT_VERSION}"; exit 0 ;;
+  esac
+
   check_root
   check_os
   install_self_cmd
+
+  # 非交互子命令（便于自动化）
+  case "${1:-}" in
+    start)   start_service;   exit 0 ;;
+    stop)    stop_service;    exit 0 ;;
+    restart) restart_service; exit 0 ;;
+    status)  show_status;     exit 0 ;;
+    info)    show_info;       exit 0 ;;
+    update)  update_script;   exit 0 ;;
+    update-xray) update_xray; exit 0 ;;
+    "") ;;
+    *) err "未知参数: $1 (可用: start|stop|restart|status|info|update|update-xray|--version)"; exit 1 ;;
+  esac
 
   while true; do
     show_menu
