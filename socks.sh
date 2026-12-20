@@ -9,11 +9,13 @@ set -euo pipefail
 umask 077
 
 # ======================== 全局变量 ========================
-SCRIPT_VERSION="2.0.0"
+SCRIPT_VERSION="2.0.1"
 SCRIPT_URL="https://raw.githubusercontent.com/moyuem/ddns-cf/main/socks.sh"
 SCRIPT_SHA_URL="${SCRIPT_URL}.sha256"
 RUN_USER="xray-socks"
 LOGROTATE_FILE="/etc/logrotate.d/xray-socks"
+CLI_MODE=0
+XRAY_UPDATED=0
 SCRIPT_PATH="/usr/local/bin/socks"
 INSTALL_DIR="/usr/local/etc/xray"
 CONFIG_FILE="${INSTALL_DIR}/config.json"
@@ -58,6 +60,7 @@ check_os() {
 }
 
 press_any_key() {
+  [[ "${CLI_MODE:-0}" -eq 1 ]] && return 0
   echo ""
   read -rp "按回车键返回菜单..." _ || true
 }
@@ -204,7 +207,12 @@ validate_port() {
     return 1
   fi
 
-  if (( port < 1 || port > 65535 )); then
+  if [[ "${port}" =~ ^0[0-9]+$ ]]; then
+    err "端口不能包含前导零"
+    return 1
+  fi
+
+  if (( ${#port} > 5 )) || (( 10#${port} < 1 || 10#${port} > 65535 )); then
     err "端口必须在 1-65535 之间"
     return 1
   fi
@@ -240,6 +248,24 @@ restore_file_or_remove() {
     mv -f "${backup_path}" "${target_path}"
   else
     rm -f "${target_path}"
+  fi
+}
+
+restore_config_backups() {
+  local config_backup="$1" data_backup="$2" service_backup="${3:-}"
+
+  restore_file_or_remove "${config_backup}" "${CONFIG_FILE}"
+  restore_file_or_remove "${data_backup}" "${DATA_FILE}"
+  if [[ -n "${service_backup}" ]]; then
+    if [[ -f "${service_backup}" ]]; then
+      mv -f "${service_backup}" "${SERVICE_FILE}"
+      systemctl daemon-reload 2>/dev/null || true
+    else
+      rm -f "${service_backup}"
+    fi
+  fi
+  if [[ -f "${CONFIG_FILE}" || -f "${DATA_FILE}" ]]; then
+    apply_permissions
   fi
 }
 
@@ -411,8 +437,7 @@ install_self_cmd() {
 
   # 本地文件可用 → 直接复制
   if [[ -n "${src}" && -f "${src}" ]]; then
-    cp -f "${src}" "${SCRIPT_PATH}" 2>/dev/null || true
-    chmod +x "${SCRIPT_PATH}" 2>/dev/null || true
+    install -m 0755 "${src}" "${SCRIPT_PATH}" 2>/dev/null || true
     return 0
   fi
 
@@ -421,8 +446,7 @@ install_self_cmd() {
   tmp_script="$(mktemp /tmp/socks_self.XXXXXX)"
   if curl -fsL --max-time 15 "${SCRIPT_URL}" -o "${tmp_script}" 2>/dev/null; then
     if validate_script_file "${tmp_script}" && verify_script_checksum "${tmp_script}"; then
-      cp -f "${tmp_script}" "${SCRIPT_PATH}"
-      chmod +x "${SCRIPT_PATH}"
+      install -m 0755 "${tmp_script}" "${SCRIPT_PATH}"
       msg "已安装快捷命令: socks"
     else
       warn "下载的快捷命令校验失败，已跳过安装"
@@ -477,6 +501,7 @@ fetch_latest_release_json() {
 
 install_xray() {
   local mode="${1:-install}"
+  XRAY_UPDATED=0
 
   if [[ -f "${XRAY_BIN}" && "${mode}" != "update" ]]; then
     msg "Xray 已存在，跳过下载"
@@ -586,7 +611,7 @@ install_xray() {
   rm -rf "${tmp_zip}" "${tmp_checksum}" "${tmp_dir}"
 
   if [[ "${mode}" == "update" && -n "${bin_backup}" ]]; then
-    if [[ -f "${CONFIG_FILE}" ]] && ! "${XRAY_BIN}" run -test -config "${CONFIG_FILE}" >/dev/null 2>&1; then
+    if [[ -f "${CONFIG_FILE}" ]] && ! validate_xray_config >/dev/null 2>&1; then
       mv -f "${bin_backup}" "${XRAY_BIN}"
       err "新版本无法加载现有配置，已回滚到旧版本"
       return 1
@@ -594,6 +619,7 @@ install_xray() {
     rm -f "${bin_backup}"
   fi
 
+  XRAY_UPDATED=1
   msg "Xray ${latest_ver} 安装完成"
 }
 
@@ -611,7 +637,7 @@ update_xray() {
     return
   fi
 
-  if install_xray update; then
+  if install_xray update && [[ "${XRAY_UPDATED:-0}" -eq 1 ]]; then
     if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
       systemctl restart "${SERVICE_NAME}" 2>/dev/null || true
       sleep 1
@@ -645,13 +671,16 @@ write_user_data() {
   mv -f "${data_tmp}" "${DATA_FILE}"
 }
 
-# 创建专用非 root 用户
+# 创建专用非 root 用户和组
 ensure_run_user() {
+  if ! getent group "${RUN_USER}" &>/dev/null; then
+    groupadd --system "${RUN_USER}"
+  fi
   if ! id -u "${RUN_USER}" &>/dev/null; then
     local nologin="/usr/sbin/nologin"
     [[ -x "${nologin}" ]] || nologin="/sbin/nologin"
     [[ -x "${nologin}" ]] || nologin="/bin/false"
-    useradd --system --no-create-home --shell "${nologin}" "${RUN_USER}"
+    useradd --system --no-create-home --gid "${RUN_USER}" --shell "${nologin}" "${RUN_USER}"
   fi
 }
 
@@ -790,8 +819,19 @@ validate_xray_config() {
     return 1
   fi
 
-  local output=""
-  if ! output="$("${XRAY_BIN}" run -test -config "${CONFIG_FILE}" 2>&1)"; then
+  local output="" rc=0
+  if id -u "${RUN_USER}" &>/dev/null && command -v runuser &>/dev/null; then
+    output="$(runuser -u "${RUN_USER}" -- "${XRAY_BIN}" run -test -config "${CONFIG_FILE}" 2>&1)" || rc=$?
+  elif id -u "${RUN_USER}" &>/dev/null && command -v su &>/dev/null; then
+    output="$(su -s /bin/sh "${RUN_USER}" -c 'exec "$1" run -test -config "$2"' -- "${XRAY_BIN}" "${CONFIG_FILE}" 2>&1)" || rc=$?
+  else
+    output="$("${XRAY_BIN}" run -test -config "${CONFIG_FILE}" 2>&1)" || rc=$?
+    if id -u "${RUN_USER}" &>/dev/null; then
+      apply_permissions
+    fi
+  fi
+
+  if (( rc != 0 )); then
     err "Xray 配置校验失败"
     [[ -n "${output}" ]] && echo "${output}"
     return 1
@@ -817,6 +857,7 @@ ExecStart=${XRAY_BIN} run -config ${CONFIG_FILE}
 Restart=on-failure
 RestartSec=5s
 LimitNOFILE=65535
+UMask=0027
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
@@ -1048,15 +1089,29 @@ install_proxy() {
     return
   fi
 
+  local config_backup="" data_backup=""
+  if [[ -f "${CONFIG_FILE}" ]]; then
+    config_backup="${CONFIG_FILE}.bak.$$"
+    cp -pf "${CONFIG_FILE}" "${config_backup}"
+  fi
+  if [[ -f "${DATA_FILE}" ]]; then
+    data_backup="${DATA_FILE}.bak.$$"
+    cp -pf "${DATA_FILE}" "${data_backup}"
+  fi
+
   if ! generate_config "${port}" "${user}" "${pass}"; then
+    restore_config_backups "${config_backup}" "${data_backup}"
     press_any_key
     return
   fi
 
   if ! validate_xray_config; then
+    restore_config_backups "${config_backup}" "${data_backup}"
     press_any_key
     return
   fi
+
+  rm -f "${config_backup}" "${data_backup}"
 
   create_service
 
@@ -1202,29 +1257,26 @@ enable_traffic_stats_for_existing_config() {
   local data_backup=""
   if [[ -f "${CONFIG_FILE}" ]]; then
     config_backup="${CONFIG_FILE}.bak.$$"
-    cp -f "${CONFIG_FILE}" "${config_backup}"
+    cp -pf "${CONFIG_FILE}" "${config_backup}"
   fi
   if [[ -f "${DATA_FILE}" ]]; then
     data_backup="${DATA_FILE}.bak.$$"
-    cp -f "${DATA_FILE}" "${data_backup}"
+    cp -pf "${DATA_FILE}" "${data_backup}"
   fi
 
   if ! generate_config "${CURRENT_PORT}" "${CURRENT_USER}" "${CURRENT_PASS}"; then
-    restore_file_or_remove "${config_backup}" "${CONFIG_FILE}"
-    restore_file_or_remove "${data_backup}" "${DATA_FILE}"
+    restore_config_backups "${config_backup}" "${data_backup}"
     return 1
   fi
 
   if ! validate_xray_config; then
-    restore_file_or_remove "${config_backup}" "${CONFIG_FILE}"
-    restore_file_or_remove "${data_backup}" "${DATA_FILE}"
+    restore_config_backups "${config_backup}" "${data_backup}"
     return 1
   fi
 
   if systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
     if ! systemctl restart "${SERVICE_NAME}" 2>/dev/null; then
-      restore_file_or_remove "${config_backup}" "${CONFIG_FILE}"
-      restore_file_or_remove "${data_backup}" "${DATA_FILE}"
+      restore_config_backups "${config_backup}" "${data_backup}"
       systemctl restart "${SERVICE_NAME}" 2>/dev/null || true
       err "启用流量统计失败，已恢复原配置。"
       return 1
@@ -1232,8 +1284,7 @@ enable_traffic_stats_for_existing_config() {
 
     sleep 1
     if ! systemctl is-active --quiet "${SERVICE_NAME}" 2>/dev/null; then
-      restore_file_or_remove "${config_backup}" "${CONFIG_FILE}"
-      restore_file_or_remove "${data_backup}" "${DATA_FILE}"
+      restore_config_backups "${config_backup}" "${data_backup}"
       systemctl restart "${SERVICE_NAME}" 2>/dev/null || true
       err "启用流量统计后服务未能正常运行，已恢复原配置。"
       return 1
@@ -1263,25 +1314,35 @@ stat_value_from_output() {
   fi
 
   awk -v target="${stat_name}" '
-    function print_value(line, value) {
-      value = line
-      if (sub(/^.*"?value"?[[:space:]]*:[[:space:]]*"?/, "", value)) {
-        sub(/[^0-9].*$/, "", value)
-        if (value != "") {
-          print value + 0
-          exit
-        }
+    function extract_val(text, val) {
+      if (match(text, /"?value"?[[:space:]]*:[[:space:]]*"?[0-9]+/)) {
+        val = substr(text, RSTART, RLENGTH)
+        sub(/^.*:[[:space:]]*"?/, "", val)
+        print val + 0
+        exit
       }
     }
 
-    index($0, "name: \"" target "\"") || (index($0, target) && $0 ~ /"?name"?[[:space:]]*:/) {
-      found = 1
-      print_value($0)
-      next
-    }
-
-    found {
-      print_value($0)
+    {
+      pos = index($0, target)
+      if (pos > 0 && $0 ~ /"?name"?[[:space:]]*:/) {
+        rest = substr($0, pos + length(target))
+        if (match(rest, /}/)) {
+          # 单行对象（如压缩 JSON），只截断到当前对象结尾，避免串到下一项
+          rest = substr(rest, 1, RSTART - 1)
+          extract_val(rest)
+          exit
+        }
+        extract_val(rest)
+        found = 1
+        next
+      }
+      if (found) {
+        if ($0 ~ /}/ || $0 ~ /"?name"?[[:space:]]*:/) {
+          exit
+        }
+        extract_val($0)
+      }
     }
   ' <<< "${output}"
 }
@@ -1375,25 +1436,28 @@ modify_config() {
 
   local config_backup=""
   local data_backup=""
+  local service_backup=""
   if [[ -f "${CONFIG_FILE}" ]]; then
     config_backup="${CONFIG_FILE}.bak.$$"
-    cp -f "${CONFIG_FILE}" "${config_backup}"
+    cp -pf "${CONFIG_FILE}" "${config_backup}"
   fi
   if [[ -f "${DATA_FILE}" ]]; then
     data_backup="${DATA_FILE}.bak.$$"
-    cp -f "${DATA_FILE}" "${data_backup}"
+    cp -pf "${DATA_FILE}" "${data_backup}"
+  fi
+  if [[ -f "${SERVICE_FILE}" ]]; then
+    service_backup="${SERVICE_FILE}.bak.$$"
+    cp -pf "${SERVICE_FILE}" "${service_backup}"
   fi
 
   if ! generate_config "${port}" "${user}" "${pass}"; then
-    restore_file_or_remove "${config_backup}" "${CONFIG_FILE}"
-    restore_file_or_remove "${data_backup}" "${DATA_FILE}"
+    restore_config_backups "${config_backup}" "${data_backup}" "${service_backup}"
     press_any_key
     return
   fi
 
   if ! validate_xray_config; then
-    restore_file_or_remove "${config_backup}" "${CONFIG_FILE}"
-    restore_file_or_remove "${data_backup}" "${DATA_FILE}"
+    restore_config_backups "${config_backup}" "${data_backup}" "${service_backup}"
     press_any_key
     return
   fi
@@ -1401,8 +1465,7 @@ modify_config() {
   create_service >/dev/null
 
   if ! systemctl restart "${SERVICE_NAME}" 2>/dev/null; then
-    restore_file_or_remove "${config_backup}" "${CONFIG_FILE}"
-    restore_file_or_remove "${data_backup}" "${DATA_FILE}"
+    restore_config_backups "${config_backup}" "${data_backup}" "${service_backup}"
     systemctl restart "${SERVICE_NAME}" 2>/dev/null || true
     err "重启失败，已恢复旧配置"
     press_any_key
@@ -1415,13 +1478,12 @@ modify_config() {
       open_firewall "${port}"
       close_firewall "${CURRENT_PORT}"
     fi
-    rm -f "${config_backup}" "${data_backup}"
+    rm -f "${config_backup}" "${data_backup}" "${service_backup}"
     msg "✅ 配置已更新并重启成功"
     echo ""
     show_connection_info "${port}" "${user}" "${pass}"
   else
-    restore_file_or_remove "${config_backup}" "${CONFIG_FILE}"
-    restore_file_or_remove "${data_backup}" "${DATA_FILE}"
+    restore_config_backups "${config_backup}" "${data_backup}" "${service_backup}"
     systemctl restart "${SERVICE_NAME}" 2>/dev/null || true
     err "重启失败，已恢复旧配置"
   fi
@@ -1438,11 +1500,25 @@ update_script() {
 
   if curl -fsL --max-time 15 "${SCRIPT_URL}?t=$(date +%s)" -o "${tmp}" 2>/dev/null; then
     if validate_script_file "${tmp}" && verify_script_checksum "${tmp}"; then
-      local new_ver
+      local new_ver new_sha cur_sha=""
       new_ver="$(sed -n 's/^SCRIPT_VERSION="\(.*\)"$/\1/p' "${tmp}" | sed -n '1p')"
+      new_sha="$(sha256_file "${tmp}" || true)"
+      [[ -f "${SCRIPT_PATH}" ]] && cur_sha="$(sha256_file "${SCRIPT_PATH}" || true)"
+
+      if [[ -n "${new_sha}" && "${new_sha}" == "${cur_sha}" ]]; then
+        rm -f "${tmp}"
+        msg "脚本已是最新版本 (${SCRIPT_VERSION})"
+        press_any_key
+        return
+      fi
+
       msg "当前版本: ${SCRIPT_VERSION}，远程版本: ${new_ver:-未知}"
       install -m 0755 "${tmp}" "${SCRIPT_PATH}"
       rm -f "${tmp}"
+      if [[ "${CLI_MODE:-0}" -eq 1 ]]; then
+        msg "✅ 更新成功 (${new_ver:-未知})"
+        return
+      fi
       msg "✅ 更新成功，即将重新加载..."
       sleep 1
       exec "${SCRIPT_PATH}"
@@ -1470,7 +1546,7 @@ full_uninstall() {
   echo "  ║    3. 删除所有配置和日志                     ║"
   echo "  ║    4. 清理防火墙规则                         ║"
   echo "  ║    5. 删除快捷命令 socks                     ║"
-  echo "  ║    6. 保留系统依赖包(curl/jq/unzip)                   ║"
+  echo "  ║    6. 保留系统依赖包(curl/jq/unzip)          ║"
   echo "  ╚══════════════════════════════════════════════╝"
   echo -e "${NC}"
 
@@ -1555,7 +1631,7 @@ full_uninstall() {
   echo ""
   echo -e "${GREEN}${BOLD}"
   echo "  ╔══════════════════════════════════════════════╗"
-  echo "  ║     ✅ 卸载完成(系统依赖包未删除)     ║"
+  echo "  ║       ✅ 卸载完成（依赖包未删除）            ║"
   echo "  ╚══════════════════════════════════════════════╝"
   echo -e "${NC}"
 
@@ -1564,7 +1640,9 @@ full_uninstall() {
 
 # ======================== 菜单 ========================
 show_menu() {
-  clear
+  if [[ -t 1 && -n "${TERM:-}" ]]; then
+    clear 2>/dev/null || true
+  fi
 
   # 服务状态
   local status_text
@@ -1623,8 +1701,11 @@ show_menu() {
 
 # ======================== 主入口 ========================
 main() {
-  case "${1:-}" in
+  local cmd="${1:-}"
+  case "${cmd}" in
     -v|--version) echo "socks.sh ${SCRIPT_VERSION}"; exit 0 ;;
+    ""|start|stop|restart|status|info|update|update-xray) ;;
+    *) err "未知参数: ${cmd} (可用: start|stop|restart|status|info|update|update-xray|--version)"; exit 1 ;;
   esac
 
   check_root
@@ -1632,16 +1713,14 @@ main() {
   install_self_cmd
 
   # 非交互子命令（便于自动化）
-  case "${1:-}" in
-    start)   start_service;   exit 0 ;;
-    stop)    stop_service;    exit 0 ;;
-    restart) restart_service; exit 0 ;;
-    status)  show_status;     exit 0 ;;
-    info)    show_info;       exit 0 ;;
-    update)  update_script;   exit 0 ;;
-    update-xray) update_xray; exit 0 ;;
-    "") ;;
-    *) err "未知参数: $1 (可用: start|stop|restart|status|info|update|update-xray|--version)"; exit 1 ;;
+  case "${cmd}" in
+    start)       CLI_MODE=1; start_service;   exit 0 ;;
+    stop)        CLI_MODE=1; stop_service;    exit 0 ;;
+    restart)     CLI_MODE=1; restart_service; exit 0 ;;
+    status)      CLI_MODE=1; show_status;     exit 0 ;;
+    info)        CLI_MODE=1; show_info;       exit 0 ;;
+    update)      CLI_MODE=1; update_script;   exit 0 ;;
+    update-xray) CLI_MODE=1; update_xray;     exit 0 ;;
   esac
 
   while true; do
