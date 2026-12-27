@@ -9,7 +9,7 @@ set -euo pipefail
 umask 077
 
 # ======================== 全局变量 ========================
-SCRIPT_VERSION="2.0.1"
+SCRIPT_VERSION="2.0.2"
 SCRIPT_URL="https://raw.githubusercontent.com/moyuem/ddns-cf/main/socks.sh"
 SCRIPT_SHA_URL="${SCRIPT_URL}.sha256"
 RUN_USER="xray-socks"
@@ -1533,6 +1533,21 @@ update_script() {
   press_any_key
 }
 
+# 检查是否有其它 systemd 服务引用共享的 Xray 二进制（例如 xray-ss）
+other_service_uses_xray() {
+  local unit
+  shopt -s nullglob
+  for unit in /etc/systemd/system/*.service; do
+    [[ "${unit}" == "${SERVICE_FILE}" ]] && continue
+    if grep -qF "${XRAY_BIN}" "${unit}" 2>/dev/null; then
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
 # ---- 完整卸载 ----
 full_uninstall() {
   echo ""
@@ -1542,7 +1557,7 @@ full_uninstall() {
   echo "  ╠══════════════════════════════════════════════╣"
   echo "  ║  将执行以下操作:                             ║"
   echo "  ║    1. 停止并删除代理服务                     ║"
-  echo "  ║    2. 删除 Xray 程序文件                     ║"
+  echo "  ║    2. 删除 Xray 程序文件(无其它服务共用时)   ║"
   echo "  ║    3. 删除所有配置和日志                     ║"
   echo "  ║    4. 清理防火墙规则                         ║"
   echo "  ║    5. 删除快捷命令 socks                     ║"
@@ -1580,10 +1595,14 @@ full_uninstall() {
   fi
   systemctl daemon-reload 2>/dev/null
 
-  # 3. 删除 Xray 二进制
+  # 3. 删除 Xray 二进制（若有其它如 xray-ss 共用则保留）
   if [[ -f "${XRAY_BIN}" ]]; then
-    rm -f "${XRAY_BIN}"
-    msg "  ✔ 已删除程序: ${XRAY_BIN}"
+    if other_service_uses_xray; then
+      warn "  ⓘ 检测到其他 systemd 服务正在使用 ${XRAY_BIN}，已保留程序文件"
+    else
+      rm -f "${XRAY_BIN}"
+      msg "  ✔ 已删除程序: ${XRAY_BIN}"
+    fi
   fi
 
   # 4. 删除配置和日志目录（路径为固定常量，先做非空检查）
@@ -1599,6 +1618,9 @@ full_uninstall() {
   if id -u "${RUN_USER}" &>/dev/null; then
     userdel "${RUN_USER}" 2>/dev/null || true
     msg "  ✔ 已删除用户: ${RUN_USER}"
+  fi
+  if getent group "${RUN_USER}" &>/dev/null; then
+    groupdel "${RUN_USER}" 2>/dev/null || true
   fi
 
   # 5. 清理防火墙
